@@ -101,6 +101,14 @@ Changelog:
   (`content`, `min-content`, `fit-content`, `stretch`) work, in the `flex`
   shorthand and in `flex-basis`, for rows and columns. The shorthand
   dropped them and used `0%`.
+* Security: `top.navigation.navigate()` and `top.navigation.reload()` called
+  from a sandboxed frame without `allow-top-navigation` are refused, as
+  `location` already did. `navigation.navigate()` also refuses the URL
+  schemes that `location` refuses and logs them. Refused calls, and calls
+  made while a frame is loading, reject their promises, and
+  `navigation.reload()` always reloads the top page's URL. A relative URL
+  with a colon in its query or fragment (`page?t=12:30`) is no longer
+  refused by `location`.
 
 1.0.60:
 ======

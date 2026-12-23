@@ -19882,6 +19882,25 @@ ns_nav_run_intercept(JSContext *ctx, ns_js *js, JSValueConst ev,
     return JS_UNDEFINED;
 }
 
+static gboolean ns_location_target_allowed(const char *s);
+static void ns_location_log_blocked(ns_js *js, const char *s);
+static gboolean ns_location_nav_in_iframe(ns_js *js);
+
+static gboolean
+ns_nav_caller_may_navigate(JSContext *ctx, ns_js *js)
+{
+    JSContext *caller = JS_GetCallerRealm(ctx);
+    return ns_js_realm_may_navigate_top(js, caller ? caller : ctx);
+}
+
+static JSValue
+ns_nav_rejected_result(JSContext *ctx, const char *name, const char *msg)
+{
+    return ns_nav_result(ctx,
+        ns_nav_settled_promise(ctx, ns_nav_dom_error(ctx, name, msg), TRUE),
+        ns_nav_settled_promise(ctx, ns_nav_dom_error(ctx, name, msg), TRUE));
+}
+
 static JSValue
 ns_nav_navigate(JSContext *ctx, JSValueConst this_val,
                 int argc, JSValueConst *argv)
@@ -19893,8 +19912,12 @@ ns_nav_navigate(JSContext *ctx, JSValueConst this_val,
                 "navigate: a URL is required"), TRUE),
             ns_nav_settled_promise(ctx, ns_nav_dom_error(ctx, "SyntaxError",
                 "navigate: a URL is required"), TRUE));
+    if (!ns_nav_caller_may_navigate(ctx, js))
+        return ns_nav_rejected_result(ctx, "SecurityError",
+            "navigate: the frame may not navigate the top page");
     ns_history_ensure_stack(js);
     const char *raw = JS_ToCString(ctx, argv[0]);
+    gboolean target_allowed = ns_location_target_allowed(raw);
     char *url = NULL;
     if (raw && *raw) {
         if (js->current_url && *js->current_url)
@@ -20026,9 +20049,18 @@ ns_nav_navigate(JSContext *ctx, JSValueConst this_val,
         JS_FreeValue(ctx, fres[0]); JS_FreeValue(ctx, fres[1]);
         JS_FreeValue(ctx, ev);
         ret = ns_nav_result(ctx, committed, finished);
+    } else if (!target_allowed) {
+        JS_FreeValue(ctx, ev);
+        ns_location_log_blocked(js, url);
+        ret = ns_nav_rejected_result(ctx, "NotSupportedError",
+            "navigate: the URL scheme is not allowed");
+    } else if (ns_location_nav_in_iframe(js)) {
+        JS_FreeValue(ctx, ev);
+        ret = ns_nav_rejected_result(ctx, "AbortError",
+            "navigate: a frame is still loading");
     } else {
         JS_FreeValue(ctx, ev);
-        if (js->nav_cb && ns_js_realm_may_navigate_top(js, ctx))
+        if (js->nav_cb)
             js->nav_cb(url, FALSE, js->nav_user_data);
         JSValue cur1 = ns_nav_current_entry_value(ctx, js);
         JSValue cur2 = ns_nav_current_entry_value(ctx, js);
@@ -20048,8 +20080,14 @@ ns_nav_reload(JSContext *ctx, JSValueConst this_val,
 {
     (void)this_val; (void)argc; (void)argv;
     ns_js *js = js_from_ctx(ctx);
-    if (js && js->nav_cb && js->current_url)
-        js->nav_cb(js->current_url, TRUE, js->nav_user_data);
+    if (js && !ns_nav_caller_may_navigate(ctx, js))
+        return ns_nav_rejected_result(ctx, "SecurityError",
+            "reload: the frame may not reload the top page");
+    if (ns_location_nav_in_iframe(js))
+        return ns_nav_rejected_result(ctx, "AbortError",
+            "reload: a frame is still loading");
+    if (js && js->nav_cb)
+        js->nav_cb(ns_js_top_url(js), TRUE, js->nav_user_data);
     JSValue cur1 = ns_nav_current_entry_value(ctx, js);
     JSValue cur2 = ns_nav_current_entry_value(ctx, js);
     return ns_nav_result(ctx, ns_nav_settled_promise(ctx, cur1, FALSE),
@@ -59848,8 +59886,6 @@ static const char ns_iframe_scope_bootstrap[] =
     "  return { window: win, location: loc, history: hist };"
     "})";
 
-static gboolean ns_location_target_allowed(const char *s);
-
 static JSValue
 ns_js_dom_string_list(ns_js *js, JSContext *ctx, JSValueConst items)
 {
@@ -73416,10 +73452,7 @@ static gboolean
 ns_location_target_allowed(const char *s)
 {
     if (!s || !*s) return FALSE;
-    if (s[0] == '/' || s[0] == '?' || s[0] == '#') return TRUE;
-    const char *colon = strchr(s, ':');
-    const char *slash = strchr(s, '/');
-    if (!colon || (slash && slash < colon)) return TRUE;
+    if (s[strcspn(s, ":/?#")] != ':') return TRUE;
     static const char *const allowed[] = {
         "http:", "https:", "about:", "data:", "mailto:", NULL,
     };
